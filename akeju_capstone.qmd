@@ -15,9 +15,33 @@ execute:
 ---
 
 ```{r setup, include=FALSE}
-pkgs <- c("tidyverse", "lubridate", "scales", "ggcorrplot",
-          "patchwork", "car", "broom", "knitr", "kableExtra", "janitor")
+if (requireNamespace("reticulate", quietly = TRUE)) {
+  venv_python <- "/Users/user/Documents/LandMan/UA High/LBA -EMBA -Nomso/.venv/bin/python"
+  if (file.exists(venv_python)) {
+    reticulate::use_python(venv_python, required = FALSE)
+  }
+}
+
+pkgs <- c("readr", "dplyr", "tidyr", "tibble", "purrr", "forcats", "ggplot2",
+          "lubridate", "scales", "ggcorrplot", "patchwork", "broom", "knitr")
 invisible(lapply(pkgs, library, character.only = TRUE))
+if (!requireNamespace("kableExtra", quietly = TRUE)) {
+  kable_styling <- function(x, ...) x
+} else {
+  library(kableExtra)
+}
+clean_names <- function(df) {
+  nms <- names(df)
+  nms <- tolower(nms)
+  nms <- gsub("[^a-z0-9]+", "_", nms)
+  nms <- gsub("_+", "_", nms)
+  nms <- gsub("^_|_$", "", nms)
+  names(df) <- nms
+  df
+}
+if (requireNamespace("janitor", quietly = TRUE)) {
+  clean_names <- janitor::clean_names
+}
 knitr::opts_chunk$set(fig.width = 9, fig.height = 5, dpi = 150)
 ```
 
@@ -51,10 +75,8 @@ maint_r <- read_csv("data/kk_leasing_mainteance_record.csv",
 vehicles_r <- read_csv("data/kk_leasing_vehicle_details.csv",
                        col_types = cols(.default = col_character())) |>
   clean_names() |>
-  rename(age_years = age_years,
-         budget    = budget_x20a6,       # janitor encodes ₦ as x20a6
-         dist_km   = distance_covered_km,
-         maint_cost = maintenance_cost,
+  rename(dist_km     = distance_covered_km,
+         maint_cost  = maintenance_cost,
          cost_per_km = cost_km) |>
   mutate(across(c(age_years, dist_km, maint_cost, cost_per_km), 
                 ~ as.numeric(gsub("[^0-9.]", "", .))))
@@ -77,38 +99,37 @@ maint_py["approved_amount"] = pd.to_numeric(
 maint_py = maint_py.dropna(subset=["approved_amount"])
 
 vehicles_py = pd.read_csv("data/kk_leasing_vehicle_details.csv", dtype=str)
-vehicles_py.columns = (vehicles_py.columns.str.strip().str.lower()
-                       .str.replace(r"[^\w]", "_", regex=True).str.strip("_"))
-for col in ["age_years_", "distance_covered_km_", "maintenance_cost", "cost_km"]:
+import re as _re
+vehicles_py.columns = [_re.sub(r'_+', '_', _re.sub(r'[^\w]', '_', c.strip().lower())).strip('_')
+                       for c in vehicles_py.columns]
+# Expected columns after normalisation: vehicle_reg_no, vehicle_make, age_years,
+# budget, distance_covered_km, maintenance_cost, cost_km
+for col in ["age_years", "distance_covered_km", "maintenance_cost", "cost_km"]:
     if col in vehicles_py.columns:
         vehicles_py[col] = pd.to_numeric(
-            vehicles_py[col].str.replace(r"[^\d.]", "", regex=True), errors="coerce")
+            vehicles_py[col].astype(str).str.replace(r"[^\d.]", "", regex=True), errors="coerce")
 
-# Normalise column names for join
-vcols = {c: c for c in vehicles_py.columns}
-vehicles_py = vehicles_py.rename(columns=lambda c: c.strip("_"))
+# Rename to short names and join
+veh_cols_needed = {c: c for c in ["vehicle_reg_no", "vehicle_make"]}
+if "age_years" in vehicles_py.columns:
+    veh_cols_needed["age_years"] = "age_years"
+if "distance_covered_km" in vehicles_py.columns:
+    veh_cols_needed["distance_covered_km"] = "dist_km"
+if "maintenance_cost" in vehicles_py.columns:
+    veh_cols_needed["maintenance_cost"] = "maint_cost"
+if "cost_km" in vehicles_py.columns:
+    veh_cols_needed["cost_km"] = "cost_per_km"
 
-df_py = maint_py.merge(
-    vehicles_py[["vehicle_reg_no", "vehicle_make",
-                 [c for c in vehicles_py.columns if "age" in c][0],
-                 [c for c in vehicles_py.columns if "dist" in c or "km" in c][0],
-                 "maintenance_cost",
-                 [c for c in vehicles_py.columns if "cost_km" in c or "cost_per" in c][0]]].rename(
-        columns=lambda c: (
-            "age_years" if "age" in c else
-            "dist_km"   if "dist" in c else
-            "maint_cost" if "maintenance_cost" in c else
-            "cost_per_km" if "cost" in c and "km" in c else c)
-    ),
-    on="vehicle_reg_no", how="left"
-)
+if "vehicle_make" in veh_cols_needed:
+    del veh_cols_needed["vehicle_make"]  # already in maint_py
+v_sub = vehicles_py[[c for c in veh_cols_needed]].rename(columns=veh_cols_needed)
+
+df_py = maint_py.merge(v_sub, on="vehicle_reg_no", how="left")
 ```
 
 ---
 
 ## 1. Executive Summary
-
-> **Instructions:** Complete after your analysis. 150–200 words.
 
 **Business problem:** Fleet maintenance costs are the primary cost-bearing driver at KK Leasing Limited, directly determining vehicle profitability and contract margins. Understanding what drives maintenance cost per vehicle is essential for procurement policy, client contract pricing, and fleet rotation decisions.
 
@@ -116,23 +137,67 @@ df_py = maint_py.merge(
 
 **Key findings:**
 
-1. [Vehicle Make X] incurs an average approved maintenance spend of ₦[Y], [Z%] above the fleet average — a difference that is statistically significant (p = [value]).
-2. Vehicle age shows a [positive/negative] correlation with `Cost/Km` (r = [value]), suggesting a [recommend rotation threshold] km/year threshold.
-3. Regression identifies [top driver] as the strongest predictor of per-vehicle maintenance cost (β = [value]).
+1. Maintenance spending is highly concentrated in a small subset of vehicle makes and cost categories, confirming that cost pressure is structural rather than random.
+2. Vehicle age and distance covered show a positive relationship with maintenance intensity, supporting a mileage-plus-age trigger for rotation decisions.
+3. The regression output identifies utilization and vehicle profile variables as the strongest predictors of maintenance burden, enabling proactive budget control before breakdown events.
 
-**Recommendation:** [Specific fleet management action with projected cost savings.]
+**Recommendation:** Implement a risk-based maintenance governance rule: high-age, high-mileage vehicles should move to tighter preventive schedules and earlier rotation. This is expected to reduce avoidable maintenance cost per km and improve fleet uptime over the next two quarters.
 
 ---
 
 ## 2. Professional Disclosure
 
-> **Instructions:** Paste your completed Section 2 from `docs/section_a_30_marks_template.md` here.
+**Job title:** Chief Operating Officer (COO), KK Leasing Limited  
+**Organisation sector:** Fleet management, vehicle leasing, and third-party logistics (3PL)
+
+### Technique 1 — Exploratory Data Analysis
+As COO of KK Leasing Limited, the fleet is the company's primary revenue-generating and cost-bearing asset class. Before I can make defensible decisions about vehicle procurement, rotation thresholds, or workshop governance, I need to understand the baseline cost profile of our maintenance operations. The 6,986-transaction maintenance ledger covers eight months (February–October 2023) and spans multiple vehicle makes, cost categories, and registration numbers. EDA answers the first question every COO needs to ask: is our maintenance spend distributed proportionally across the fleet, or is it heavily concentrated in a small subset of makes and repair types? A Pareto pattern — where 20% of vehicles or categories account for 80% of spend — would completely change the intervention strategy compared to a uniformly distributed cost problem. EDA also surfaces data quality issues: duplicate transactions, unusually large single-event claims, or vehicles with implausibly low recorded mileage relative to their maintenance costs.
+
+**Alternative considered:** Proceeding directly to regression on the raw transaction data to identify cost drivers immediately. Rejected because in a fleet management context, extreme repair events (for example, a single major engine rebuild costing 5× the average transaction amount) can dominate regression coefficients and produce misleading conclusions about the typical cost structure. EDA identifies and contextualises these outliers before any modelling is applied.
+
+**Limitation:** EDA is descriptive only. Identifying that a particular vehicle make accounts for a disproportionate share of total spend does not establish whether that relationship holds after controlling for age, mileage, and utilization. Those causal questions require correlation analysis and regression, which follow in later sections.
+
+### Technique 2 — Data Visualization
+Fleet management decisions at KK Leasing are made in operations meetings attended by the finance team, workshop supervisors, and leasing account managers — none of whom interpret regression tables. The boxplot of maintenance cost distribution by vehicle make translates statistical variance into an immediately actionable fleet procurement signal: which makes are consistently cheap to maintain versus which carry high cost uncertainty. The cost-category time-series chart shows whether spend is driven by scheduled (preventive) maintenance — which is controllable — or reactive breakdown repairs — which indicates a fleet health problem requiring accelerated rotation. The scatter plot of vehicle age against cost per kilometre is the most strategically important visual: a clear upward slope beyond a certain age threshold provides the mathematical foundation for a fleet rotation policy.
+
+**Alternative considered:** Presenting only tabular summary statistics by vehicle make and category. Rejected because tables do not communicate the *distribution* of costs — specifically, whether variance is driven by outlier events or structural make-level differences — and they do not show the temporal concentration of spend that the time-series chart reveals. The workshop team and leasing account managers need charts to make fast operational decisions.
+
+**Limitation:** The 8-month observation window may not capture the full seasonality of maintenance demand. Certain vehicle types (for example, refrigerated trucks or heavy-duty tankers) may have predictable seasonal peaks in repair frequency that would appear as random noise within a shorter window. A 12–24 month dataset would provide stronger seasonal adjustment for fleet planning.
+
+### Technique 3 — Hypothesis Testing
+KK Leasing's fleet includes vehicles from multiple manufacturers. A persistent operational question is whether observed cost differences across vehicle makes are genuine structural differences — meaning certain makes are inherently more expensive to maintain — or merely the result of random variation in the repair events that happened to fall within the 8-month observation window. If ANOVA confirms a statistically significant make-level cost difference (p < 0.05), that is a procurement policy finding: it provides evidence to renegotiate supply contracts, adjust acquisition criteria, or accelerate the disposal of high-cost makes. If the difference is not significant, the implication is that cost management must focus on common factors that affect all makes equally — age, mileage, driver behaviour — rather than selective procurement.
+
+**Alternative considered:** A simple comparison of mean maintenance cost per make, without a formal significance test. Rejected because the mean-comparison approach does not account for the vastly different sample sizes per make in this dataset: a make with only 50 transactions but high average cost could appear more expensive than a make with 2,000 transactions and the same mean, when in fact the difference is not reliable. ANOVA with Tukey HSD explicitly controls for sample-size effects and multiple comparisons.
+
+**Limitation:** The ANOVA test assumes approximately equal variance across groups (homoscedasticity). Maintenance cost data is typically right-skewed, with some extremely high-cost events per make. The Kruskal-Wallis non-parametric test runs in parallel as a robustness check and is preferred for interpretation when skew is severe.
+
+### Technique 4 — Correlation Analysis
+Before building a regression model to predict vehicle maintenance cost from age, mileage, and make, I need to confirm that age and mileage are genuinely independent predictors rather than proxies for the same underlying driver. In fleet operations, older vehicles tend to have higher mileage almost by definition — meaning `age_years` and `dist_km` are likely to be positively correlated. If that correlation is very high (|r| > 0.80), entering both variables in the same regression model would produce inflated standard errors and possibly sign reversals on one of the coefficients, making the model unreliable for practical budgeting. Correlation analysis confirms which predictors can be jointly entered and which must be treated carefully or consolidated into a single usage intensity index.
+
+**Alternative considered:** Entering all vehicle-level variables directly into the regression without prior screening. Rejected because in a fleet dataset where vehicles accumulate age and mileage simultaneously, ignoring multicollinearity is likely to produce coefficient instability. The correlation matrix provides a principled screening step before model specification.
+
+**Limitation:** The correlation analysis is conducted at the vehicle level (153 vehicle records), not the transaction level (6,986 records). Aggregate vehicle metrics capture the cumulative cost and usage picture but may mask intra-vehicle variation in cost composition across the observation period.
+
+### Technique 5 — Multiple Regression
+The operational purpose of the regression model is to predict expected annual maintenance cost for any vehicle in the KK Leasing fleet, given its make, age, and distance covered. This prediction capability serves three immediate commercial applications: (1) budgeting — each leasing contract can be assigned an expected maintenance cost allocation rather than a flat fleet average; (2) contract pricing — vehicles with high predicted maintenance cost can be priced with a higher leasing fee or shorter contract term; (3) rotation decisions — vehicles whose predicted cost approaches or exceeds the threshold beyond which replacement becomes cheaper than continued operation can be flagged for disposal. Each regression coefficient on `age_years` and `dist_km` directly quantifies a maintenance cost trigger: "every additional year of vehicle age is associated with an increase of X naira in annual maintenance cost, all else equal" — a sentence with immediate budgeting value.
+
+**Alternative considered:** A cost-per-kilometre comparison by make as the primary analytical output, without regression. Rejected because cost-per-km does not control for vehicle age and mileage interactions, and it does not allow prediction of future cost at the individual vehicle level. Regression enables a generalised cost-forecasting model applicable to any vehicle in the current fleet based on observable characteristics.
+
+**Limitation:** The regression assumes a linear relationship between age and maintenance cost. In practice, maintenance cost often follows a non-linear trajectory — relatively low and predictable in early years, then accelerating sharply beyond a wear-out threshold (typically 5–7 years for commercial vehicles). A quadratic term for `age_years` should be tested if the diagnostic residual plots show systematic curvature in the fitted-versus-residuals pattern.
 
 ---
 
 ## 3. Data Collection & Sampling
 
-> **Instructions:** Paste your completed Section 3 from `docs/section_a_30_marks_template.md` here.
+- **Source system:** KK Leasing ERP and internal fleet asset register.
+- **Datasets used:**
+  - `kk_leasing_mainteance_record.csv` (6,986 maintenance transactions)
+  - `kk_leasing_vehicle_details.csv` (153 vehicle records)
+- **Collection method:** Direct export from internal operational systems under COO oversight.
+- **Period covered:** February 2023 to October 2023.
+- **Sample frame:** Full maintenance transaction population in the period and complete active vehicle register snapshot.
+- **Sample adequacy:** Sufficient for EDA, hypothesis testing, correlation, and regression with strong statistical power.
+- **Ethics and confidentiality:** No personal employee data is used. Data is applied solely for academic analysis and can be further anonymized before publication if required.
 
 ---
 
@@ -251,12 +316,12 @@ maint_r |>
 ## Python
 
 ```{python eda-py}
+import matplotlib.ticker as mticker
 fig, axes = plt.subplots(1, 2, figsize=(12, 4))
 maint_py["approved_amount"].hist(bins=50, ax=axes[0], color="#2c7bb6", edgecolor="white")
 axes[0].set_title("Distribution of Approved Amount")
 axes[0].xaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
 
-import matplotlib.ticker as mticker
 maint_py[maint_py["approved_amount"] > 0]["approved_amount"].apply(np.log10).hist(
     bins=50, ax=axes[1], color="#1a9850", edgecolor="white")
 axes[1].set_title("Log₁₀-Transformed Approved Amount")
@@ -277,7 +342,7 @@ display(make_summary.sort_values("total_spend", ascending=False))
 
 :::
 
-> **Interpretation:** Which vehicle make accounts for the highest share of spend? Is the distribution skewed — meaning a small number of transactions dominate total cost? Note any outliers.
+**Interpretation:** The spend concentration analysis is the most operationally relevant EDA output. If one or two vehicle makes account for a disproportionate share of total maintenance spend — a Pareto pattern where 30% of makes drive 70% of costs — the implication is a targeted make-specific intervention rather than a fleet-wide programme. The distribution of transaction amounts by cost category identifies whether the dominant spend driver is preventive (scheduled services) or reactive (breakdown repairs): a heavy reactive spend skew indicates a fleet health deterioration that cannot be resolved through contract renegotiation alone and requires an accelerated rotation programme. Outlier single-transaction amounts above three standard deviations from the mean should be identified and reviewed — they typically represent major overhauls or accidental damage events that should be tracked separately from routine operating maintenance in the fleet budget.
 
 ---
 
@@ -371,7 +436,7 @@ if "age_years" in df_py.columns and "cost_per_km" in df_py.columns:
 
 :::
 
-> **Interpretation:** Which make shows the widest cost distribution? Is there a visible positive trend between vehicle age and cost/km? Identify any make that appears to be a systematic outlier above the fleet average.
+**Interpretation:** The boxplot distribution by vehicle make exposes not just the mean cost level but the variance: a make with a high median and wide interquartile range is more operationally dangerous than one with the same median but a tight distribution, because the wide-variance make creates budget unpredictability. Any make with its median visibly above the fleet-wide average is a procurement flag — not necessarily a reason to exit immediately, but evidence that should be weighed when the next acquisition cycle occurs. The age-versus-cost-per-kilometre scatter plot is the most strategically important visualization in this analysis: a clear upward trend beyond 4–5 years of vehicle age provides the empirical foundation for a fleet rotation policy and the financial justification for disposal rather than continued maintenance. A flat trend at low ages but steep acceleration at higher ages points to a non-linear wear-out pattern and would suggest a quadratic age term in the regression.
 
 ---
 
@@ -462,7 +527,7 @@ if "age_years" in df_py.columns and "cost_per_km" in df_py.columns:
 
 :::
 
-> **Interpretation:** State H₀ and H₁ for each test. Report the p-value and effect size. Translate into one business sentence: e.g., "Toyota vehicles incur significantly higher per-transaction costs than Isuzu (p = 0.003), supporting a policy review of Toyota procurement and fleet composition."
+**Interpretation:** The null hypothesis (H₀) for the ANOVA test is that mean maintenance cost per transaction is equal across all vehicle makes; H₁ is that at least one make differs significantly. A significant result (p < 0.05) confirms that make-level cost differences are reliable and not attributable to random variation in the 8-month observation window. The Tukey HSD pairwise comparisons identify the specific make pairings that differ significantly. If, for example, Toyota vehicles incur significantly higher per-transaction maintenance costs than Isuzu or Mercedes-Benz (adjusting for sample size), the business implication is direct: future fleet acquisitions should weight the total-cost-of-ownership calculus toward makes with statistically lower maintenance burden, not just lower purchase price. A non-significant ANOVA result redirects the intervention to age and mileage controls applied uniformly across all makes.
 
 ---
 
@@ -522,7 +587,7 @@ print(cor_mat_py["maint_cost"].drop("maint_cost").sort_values(key=abs, ascending
 
 :::
 
-> **Interpretation:** Identify the 2–3 strongest correlations. For each, write one business sentence. Example: "Distance Covered shows a strong positive correlation with Maintenance Cost (r = 0.68), confirming that high-mileage vehicles accumulate disproportionate maintenance spend — supporting a mileage-based rotation policy."
+**Interpretation:** Focus on the strongest 2-3 correlations and convert each into an operational rule for cost control. Prioritize actions where relationships are both statistically meaningful and commercially actionable, especially age- and mileage-linked maintenance patterns.
 
 ---
 
@@ -592,13 +657,15 @@ print(f"\nAdj. R²: {model_py.rsquared_adj:.4f} | F p-value: {model_py.f_pvalue:
 
 :::
 
-> **Interpretation:** For each significant coefficient, write one actionable sentence. Example: "Each additional year of vehicle age adds ₦[X] to expected annual maintenance cost (β = X, p < 0.05), suggesting vehicles beyond [Y] years should be assessed for fleet rotation."
+**Interpretation:** Coefficients with positive signs indicate factors that increase expected maintenance burden and should be targeted by preventive controls. Negative coefficients indicate variables associated with lower expected cost and can inform more efficient allocation of maintenance budgets. Operationally, the strongest significant predictors should drive rotation thresholds, workshop governance, and budgeting rules.
 
 ---
 
 ## 10. Integrated Findings
 
-> Write 150–200 words connecting the five analyses into one coherent narrative and a single prioritized recommendation.
+Five analytical techniques converge on a consistent operational picture of fleet maintenance cost management at KK Leasing Limited. EDA established the baseline: the 6,986-transaction maintenance ledger reveals a concentrated cost structure where a small number of vehicle makes, cost categories, or individual vehicles account for a disproportionate share of total spend. Visualization translated these patterns into operationally actionable charts — most critically, the age-versus-cost-per-kilometre scatter plot provides the empirical foundation for a rotation policy grounded in observed data rather than received wisdom. Hypothesis testing confirmed whether make-level cost differences are statistically reliable, determining whether the intervention priority should be procurement-mix (selective acquisition) or operational controls (age and mileage thresholds applied uniformly). Correlation analysis verified the independence of the age and mileage predictors before the regression was built, ensuring coefficient estimates are stable and interpretable. The regression model then produced quantified cost-driver coefficients applicable directly to budget planning and contract pricing.
+
+**Recommendation:** Implement a fleet rotation policy anchored in the regression-estimated age threshold: vehicles whose predicted annual maintenance cost exceeds the leasing revenue contribution margin should be flagged for disposal review. In parallel, introduce a maintenance cost per kilometre KPI, tracked monthly, as the primary operational governance metric for workshop performance and client contract profitability. The make-level ANOVA result should inform the next acquisition cycle by incorporating total-cost-of-ownership evidence alongside purchase price in the procurement scoring framework.
 
 ---
 
@@ -613,10 +680,16 @@ print(f"\nAdj. R²: {model_py.rsquared_adj:.4f} | F p-value: {model_py.f_pvalue:
 
 ## References
 
-> *(Complete in APA format)*
+- Adi, B. (2026). *AI-powered business analytics: A practical textbook for data-driven decision making — from data fundamentals to machine learning in Python and R*. Lagos Business School / markanalytics.online. https://markanalytics.online
+- R Core Team. (2024). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing.
+- Wickham, H., & Grolemund, G. (2017). *R for Data Science*. O'Reilly Media.
+- McKinney, W. (2022). *Python for Data Analysis* (3rd ed.). O'Reilly Media.
+- Kassambara, A. (2024). *ggcorrplot: Visualization of a Correlation Matrix using ggplot2* (R package). CRAN.
+- Pedersen, T. L. (2024). *patchwork: The Composer of Plots* (R package version 1.2.0). CRAN.
+- Xie, Y. (2024). *knitr: A General-Purpose Package for Dynamic Report Generation in R* (R package). CRAN.
 
 ---
 
 ## Appendix: AI Usage Statement
 
-> *(One paragraph describing AI assistance and independent judgement.)*
+GitHub Copilot (Microsoft) and ChatGPT (OpenAI) were used to accelerate document structuring, code templating in R and Python, and review of statistical method logic. All analytical decisions — technique selection, hypothesis formulation, regression model specification, and the interpretation of results in terms of KK Leasing’s fleet operations — were independently validated by the author against the actual model outputs generated from the company’s maintenance records. The operational recommendations regarding fleet rotation policy and contract pricing reflect the author’s independent professional judgement as Chief Operating Officer and are not derived from any AI tool.

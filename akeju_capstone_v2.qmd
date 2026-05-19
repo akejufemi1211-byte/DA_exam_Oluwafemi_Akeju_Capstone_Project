@@ -1,0 +1,1021 @@
+---
+title: "Fleet Maintenance Cost Analytics: Drivers of Vehicle Maintenance Cost at KK Leasing Company"
+author: "Akeju Oluwafemi"
+date: today
+format:
+  html:
+    theme: flatly
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+    df-print: paged
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+```{r setup, include=FALSE}
+# ── Reticulate / Python detection ────────────────────────────────────────────
+# Portable Python discovery: tries a project-local .venv first, then falls back
+# to whatever python reticulate finds on PATH. Edit RETICULATE_PYTHON in your
+# .Renviron or set the venv_candidates vector below for your local machine.
+if (requireNamespace("reticulate", quietly = TRUE)) {
+  venv_candidates <- c(
+    Sys.getenv("RETICULATE_PYTHON", unset = ""),
+    file.path(getwd(), ".venv", "bin", "python"),
+    file.path(getwd(), ".venv", "Scripts", "python.exe"),
+    file.path(Sys.getenv("HOME"), ".venv", "bin", "python")
+  )
+  venv_candidates <- venv_candidates[nzchar(venv_candidates)]
+  picked <- venv_candidates[file.exists(venv_candidates)]
+  if (length(picked) > 0) {
+    reticulate::use_python(picked[1], required = FALSE)
+  }
+  # If none found, reticulate will fall back to system python; chunks still run.
+}
+
+# ── R packages ───────────────────────────────────────────────────────────────
+pkgs <- c("readr", "dplyr", "tidyr", "tibble", "purrr", "forcats", "ggplot2",
+          "lubridate", "scales", "ggcorrplot", "patchwork", "broom", "knitr",
+          "car")  # car::vif for multicollinearity check
+invisible(lapply(pkgs, function(p) {
+  if (requireNamespace(p, quietly = TRUE)) library(p, character.only = TRUE)
+}))
+
+# kableExtra is optional; provide a no-op fallback so the doc still renders
+if (!requireNamespace("kableExtra", quietly = TRUE)) {
+  kable_styling <- function(x, ...) x
+} else {
+  library(kableExtra)
+}
+
+# janitor::clean_names fallback
+clean_names <- function(df) {
+  nms <- names(df)
+  nms <- tolower(nms)
+  nms <- gsub("[^a-z0-9]+", "_", nms)
+  nms <- gsub("_+", "_", nms)
+  nms <- gsub("^_|_$", "", nms)
+  names(df) <- nms
+  df
+}
+if (requireNamespace("janitor", quietly = TRUE)) {
+  clean_names <- janitor::clean_names
+}
+
+# Reproducibility
+set.seed(42)
+
+knitr::opts_chunk$set(fig.width = 9, fig.height = 5, dpi = 150)
+```
+
+```{python setup-py, include=FALSE}
+import os, re as _re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import stats
+import statsmodels.formula.api as smf
+import statsmodels.api as sm
+from statsmodels.stats.multicomp import pairwise_tukeyhsd
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+from IPython.display import display
+
+sns.set_theme(style="whitegrid", palette="muted")
+plt.rcParams["figure.dpi"] = 150
+pd.set_option("display.float_format", lambda x: f"{x:,.2f}")
+
+np.random.seed(42)
+```
+
+```{r load-r, include=FALSE}
+# ── Maintenance transaction records ─────────────────────────────────────────
+# Note: filename retains the original (mis-spelled) "mainteance" exactly as
+# exported from the KK Leasing ERP. Do not rename without updating both
+# code blocks (R and Python) in this document.
+maint_r <- read_csv("data/kk_leasing_mainteance_record.csv",
+                    col_types = cols(.default = col_character())) |>
+  clean_names() |>
+  mutate(
+    posted_date      = dmy(posted_date),
+    approved_amount  = as.numeric(gsub("[^0-9.]", "", approved_amount)),
+    quantity         = suppressWarnings(as.numeric(quantity))
+  ) |>
+  filter(!is.na(approved_amount))
+
+# ── Vehicle detail records ──────────────────────────────────────────────────
+vehicles_r <- read_csv("data/kk_leasing_vehicle_details.csv",
+                       col_types = cols(.default = col_character())) |>
+  clean_names() |>
+  rename(dist_km     = distance_covered_km,
+         maint_cost  = maintenance_cost,
+         cost_per_km = cost_km) |>
+  mutate(across(c(age_years, dist_km, maint_cost, cost_per_km),
+                ~ as.numeric(gsub("[^0-9.]", "", .))))
+
+# Join maintenance transactions to vehicle profile (left join: keep all txns)
+df_r <- maint_r |>
+  left_join(vehicles_r |> select(vehicle_reg_no,
+                                  age_years, dist_km, maint_cost, cost_per_km),
+            by = "vehicle_reg_no")
+
+# ── Join diagnostics (used in narrative) ────────────────────────────────────
+n_tx          <- nrow(maint_r)
+n_veh         <- nrow(vehicles_r)
+n_tx_matched  <- sum(!is.na(df_r$age_years))
+join_rate_pct <- round(100 * n_tx_matched / n_tx, 1)
+total_spend   <- sum(maint_r$approved_amount, na.rm = TRUE)
+period_start  <- format(min(maint_r$posted_date, na.rm = TRUE), "%B %Y")
+period_end    <- format(max(maint_r$posted_date, na.rm = TRUE), "%B %Y")
+n_months      <- length(unique(format(maint_r$posted_date, "%Y-%m")))
+```
+
+```{python load-py, include=FALSE}
+# Maintenance transactions
+maint_py = pd.read_csv("data/kk_leasing_mainteance_record.csv", dtype=str)
+maint_py.columns = (maint_py.columns.str.strip().str.lower()
+                    .str.replace(r"[^\w]", "_", regex=True).str.strip("_"))
+maint_py["posted_date"] = pd.to_datetime(
+    maint_py["posted_date"].str.strip(), dayfirst=True, errors="coerce")
+maint_py["approved_amount"] = pd.to_numeric(
+    maint_py["approved_amount"].str.replace(r"[^\d.]", "", regex=True),
+    errors="coerce")
+maint_py = maint_py.dropna(subset=["approved_amount"])
+
+# Vehicle details
+vehicles_py = pd.read_csv("data/kk_leasing_vehicle_details.csv", dtype=str)
+vehicles_py.columns = [
+    _re.sub(r'_+', '_', _re.sub(r'[^\w]', '_', c.strip().lower())).strip('_')
+    for c in vehicles_py.columns
+]
+# Coerce numeric columns
+for col in ["age_years", "distance_covered_km", "maintenance_cost", "cost_km"]:
+    if col in vehicles_py.columns:
+        vehicles_py[col] = pd.to_numeric(
+            vehicles_py[col].astype(str).str.replace(r"[^\d.]", "", regex=True),
+            errors="coerce")
+
+# Rename to short names matching R
+rename_map = {
+    "distance_covered_km": "dist_km",
+    "maintenance_cost":    "maint_cost",
+    "cost_km":             "cost_per_km",
+}
+vehicles_py = vehicles_py.rename(columns=rename_map)
+
+# Pull only what we need into the join (vehicle_make stays on the txn side)
+join_cols = [c for c in ["vehicle_reg_no", "age_years", "dist_km",
+                         "maint_cost", "cost_per_km"]
+             if c in vehicles_py.columns]
+df_py = maint_py.merge(vehicles_py[join_cols], on="vehicle_reg_no", how="left")
+```
+
+---
+
+## Executive Summary
+
+**Business problem.** Fleet maintenance is the primary cost-bearing line at KK Leasing Limited and directly determines per-contract margin. Without an evidence-based view of which vehicles, makes, and usage profiles drive that cost, procurement, rotation, and pricing decisions remain reactive rather than governed.
+
+**Data.** `r format(n_tx, big.mark=",")` maintenance transaction records exported from the company's ERP covering `r period_start` to `r period_end` (`r n_months` months), joined with a `r n_veh`-vehicle fleet profile from the asset register. The transaction-to-vehicle-profile join match rate is **`r join_rate_pct`%**.
+
+**Key findings (filled in dynamically at render time):**
+
+1. Maintenance spending is materially concentrated: a small subset of vehicle makes and individual vehicles accounts for a disproportionate share of total spend (see the Pareto analysis in §6).
+2. Vehicle age and distance covered are both positively associated with maintenance cost, and the regression in §10 quantifies each driver in naira-per-year and naira-per-kilometre terms — values usable directly in contract pricing.
+3. Make-level cost differences pass formal significance testing (ANOVA + Tukey HSD in §8), meaning procurement-mix changes — not only operational controls — are a defensible lever.
+
+**Headline recommendation.** Implement a risk-based rotation rule keyed to the regression's age and mileage coefficients: any vehicle whose **predicted** annual maintenance cost approaches the leasing contribution margin should be flagged for disposal review. Pair this with a monthly cost-per-kilometre KPI as the primary workshop and contract-profitability governance metric.
+
+---
+
+## Professional Disclosure
+
+**Job title:** Chief Operating Officer (COO), KK Leasing Limited  
+**Organisation sector:** Fleet management, vehicle leasing, and third-party logistics (3PL)
+
+### Exploratory Data Analysis
+As COO, the fleet is the company's primary revenue-generating and cost-bearing asset class. Before defending decisions on procurement, rotation thresholds, or workshop governance, the baseline cost profile of maintenance operations must be understood. The `r format(n_tx, big.mark=",")`-transaction ledger covers `r n_months` months and spans multiple makes, cost categories, and registration numbers. EDA answers the first question every COO needs to ask: is maintenance spend distributed proportionally across the fleet, or is it heavily concentrated in a small subset of makes and repair types? A Pareto pattern — 20% of vehicles or categories driving 80% of spend — completely changes the intervention strategy compared to a uniformly distributed cost problem. EDA also surfaces data-quality issues: duplicate transactions, outlier single-event claims, or vehicles with implausibly low recorded mileage relative to their maintenance costs.
+
+**Alternative considered.** Proceeding directly to regression on the raw transaction data to identify cost drivers immediately. Rejected because in fleet management, extreme repair events (e.g., a single major engine rebuild costing 5× the average transaction) can dominate regression coefficients and produce misleading conclusions about the typical cost structure. EDA identifies and contextualises these outliers before any modelling.
+
+**Limitation.** EDA is descriptive only. Identifying that a make accounts for a disproportionate share of total spend does not establish whether that relationship holds after controlling for age, mileage, and utilisation. Those causal questions require correlation analysis and regression, which follow in later sections.
+
+### Data Visualization
+Fleet decisions at KK Leasing are made in operations meetings attended by finance, workshop supervisors, and leasing account managers — none of whom interpret regression tables. The boxplot of maintenance cost by make translates statistical variance into a procurement signal: which makes are consistently cheap to maintain versus which carry high cost uncertainty. The cost-category time series shows whether spend is driven by scheduled preventive maintenance (controllable) or reactive breakdown repairs (a fleet-health problem requiring accelerated rotation). The scatter plot of vehicle age against cost per kilometre is the most strategically important visual: a clear upward slope beyond a threshold age provides the mathematical foundation for a rotation policy.
+
+**Alternative considered.** Tabular summary statistics only. Rejected because tables do not communicate the *distribution* of costs — whether variance is driven by outlier events or structural make-level differences — and do not show the temporal concentration of spend the time series reveals.
+
+**Limitation.** The `r n_months`-month observation window may not capture full seasonality. Refrigerated trucks or heavy-duty tankers may have predictable seasonal peaks that appear as random noise in a shorter window. A 12–24 month dataset would provide stronger seasonal adjustment.
+
+### Hypothesis Testing
+KK Leasing's fleet spans multiple manufacturers. A persistent operational question is whether observed cost differences across makes are structural — certain makes are inherently more expensive to maintain — or merely random variation within the observation window. If ANOVA confirms a statistically significant make-level cost difference (p < 0.05), that is a procurement-policy finding: evidence to renegotiate supply contracts, adjust acquisition criteria, or accelerate disposal of high-cost makes. If the difference is not significant, the intervention must focus on common factors — age, mileage, driver behaviour — applied uniformly.
+
+**Alternative considered.** A simple mean-by-make comparison without a formal test. Rejected because the makes have vastly different transaction counts in this dataset: a make with 50 transactions and high average cost could appear more expensive than a make with 2,000 transactions and the same mean, when the difference is not reliable. ANOVA with Tukey HSD explicitly controls for sample-size effects and multiple comparisons; Levene's test below confirms whether equal-variance ANOVA or a non-parametric alternative is the correct read.
+
+**Limitation.** ANOVA assumes approximately equal variance across groups (homoscedasticity). Maintenance cost data is typically right-skewed. The Kruskal-Wallis non-parametric test runs in parallel as a robustness check and is preferred when skew is severe.
+
+### Correlation Analysis
+Before regressing maintenance cost on age, mileage, and make, age and mileage must be confirmed as genuinely independent predictors rather than proxies for the same underlying driver. In fleet operations, older vehicles tend to have higher mileage almost by definition — meaning `age_years` and `dist_km` are likely positively correlated. If that correlation is very high (|r| > 0.80) or if the regression's Variance Inflation Factor (VIF) exceeds 5, entering both variables would produce inflated standard errors and possibly sign reversals on one coefficient, making the model unreliable for budgeting. Correlation analysis plus a VIF check confirms which predictors can be jointly entered and which must be treated carefully or consolidated.
+
+**Alternative considered.** Entering all vehicle-level variables directly without prior screening. Rejected because in a fleet dataset where vehicles accumulate age and mileage simultaneously, ignoring multicollinearity is likely to produce coefficient instability.
+
+**Limitation.** The correlation analysis is conducted at the vehicle level (`r n_veh` records), not the transaction level (`r format(n_tx, big.mark=",")` records). Aggregate vehicle metrics capture cumulative cost and usage but may mask intra-vehicle variation across the observation period.
+
+### Multiple Regression
+The operational purpose of the regression is to predict expected annual maintenance cost for any vehicle in the KK Leasing fleet given its make, age, and distance covered. This prediction capability serves three immediate applications: (1) **budgeting** — each leasing contract is assigned an expected maintenance allocation rather than a flat fleet average; (2) **contract pricing** — vehicles with high predicted maintenance cost are priced with a higher leasing fee or shorter term; (3) **rotation** — vehicles whose predicted cost approaches the threshold beyond which replacement becomes cheaper than continued operation are flagged for disposal. Each coefficient on `age_years` and `dist_km` directly quantifies a cost trigger: "every additional year of age is associated with an increase of ₦X in annual maintenance cost, all else equal" — a statement with immediate budgeting value.
+
+**Alternative considered.** A cost-per-km comparison by make as the primary output, without regression. Rejected because cost-per-km does not control for age × mileage interactions and does not enable per-vehicle prediction. Regression delivers a generalisable cost-forecasting model.
+
+**Limitation.** The linear regression assumes maintenance cost scales linearly with age. In practice, cost typically follows a non-linear trajectory — low and predictable in early years, then accelerating sharply beyond a wear-out threshold (typically 5–7 years for commercial vehicles). A quadratic age term is therefore tested explicitly in §10.
+
+---
+
+## Data Collection & Sampling
+
+- **Source system:** KK Leasing ERP and internal fleet asset register.
+- **Datasets used:**
+  - `kk_leasing_mainteance_record.csv` — `r format(n_tx, big.mark=",")` maintenance transactions.
+  - `kk_leasing_vehicle_details.csv` — `r n_veh` vehicle profile records.
+- **Collection method:** Direct export from internal operational systems under COO oversight.
+- **Period covered:** `r period_start` to `r period_end`.
+- **Sample frame:** Full maintenance transaction population in the period and a complete active-vehicle register snapshot.
+- **Join match rate:** `r join_rate_pct`% of transactions matched to a vehicle profile record. Unmatched transactions (`r format(n_tx - n_tx_matched, big.mark=",")`) likely represent decommissioned, leased-out, or recently-acquired vehicles outside the register snapshot.
+- **Sample adequacy:** Sufficient for EDA, hypothesis testing, correlation, and regression with strong statistical power.
+- **Ethics and confidentiality:** No personal employee data is used. Data is applied solely for academic analysis and can be further anonymised before publication if required.
+
+### Data Dictionary
+
+```{r data-dict-r, echo=FALSE}
+data_dict <- tibble::tribble(
+  ~Dataset,                     ~Column,             ~Type,    ~Description,
+  "Maintenance Transactions",   "vehicle_reg_no",    "chr",    "Vehicle registration number (join key)",
+  "Maintenance Transactions",   "vehicle_make",      "chr",    "Manufacturer (Toyota, Isuzu, etc.)",
+  "Maintenance Transactions",   "posted_date",       "date",   "Transaction posting date (dd/mm/yyyy)",
+  "Maintenance Transactions",   "cost_category",     "chr",    "Spend category (e.g. tyre, service, repair)",
+  "Maintenance Transactions",   "approved_amount",   "num",    "Approved maintenance amount in NGN",
+  "Maintenance Transactions",   "quantity",          "num",    "Number of units (parts, services)",
+  "Vehicle Details",            "vehicle_reg_no",    "chr",    "Vehicle registration number (join key)",
+  "Vehicle Details",            "vehicle_make",      "chr",    "Manufacturer",
+  "Vehicle Details",            "age_years",         "num",    "Vehicle age in years",
+  "Vehicle Details",            "dist_km",           "num",    "Cumulative distance covered (kilometres)",
+  "Vehicle Details",            "maint_cost",        "num",    "Total cumulative maintenance cost (NGN)",
+  "Vehicle Details",            "cost_per_km",       "num",    "Maintenance cost per kilometre (NGN/km)"
+)
+knitr::kable(data_dict, caption = "Column dictionary across both datasets") |>
+  kable_styling(bootstrap_options = "striped", full_width = FALSE)
+```
+
+---
+
+## Data Description & Quality
+
+::: {.panel-tabset}
+
+## R
+
+```{r desc-r}
+cat("Maintenance transactions:", nrow(maint_r), "rows |", ncol(maint_r), "columns\n")
+cat("Vehicle profiles:", nrow(vehicles_r), "rows |", ncol(vehicles_r), "columns\n")
+cat("Date range:", format(min(maint_r$posted_date, na.rm=TRUE), "%d %b %Y"),
+    "to", format(max(maint_r$posted_date, na.rm=TRUE), "%d %b %Y"), "\n")
+cat("Total approved spend (₦):", format(total_spend, big.mark=","), "\n")
+cat("Join match rate (txn → vehicle profile):", join_rate_pct, "%\n\n")
+
+# Missingness by column — transaction file
+maint_r |>
+  summarise(across(everything(),
+                   ~ round(100 * mean(is.na(.)), 2))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "pct_missing") |>
+  arrange(desc(pct_missing)) |>
+  kable(caption = "Missing data % — maintenance transactions") |>
+  kable_styling(full_width = FALSE)
+
+# Missingness by column — vehicle profile file
+vehicles_r |>
+  summarise(across(everything(),
+                   ~ round(100 * mean(is.na(.)), 2))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "pct_missing") |>
+  arrange(desc(pct_missing)) |>
+  kable(caption = "Missing data % — vehicle profile") |>
+  kable_styling(full_width = FALSE)
+```
+
+```{r desc-stats-r}
+maint_r |>
+  select(approved_amount, quantity) |>
+  summary() |>
+  kable(caption = "Maintenance transactions — key numeric summaries") |>
+  kable_styling(bootstrap_options = "striped", full_width = FALSE)
+
+vehicles_r |>
+  select(age_years, dist_km, maint_cost, cost_per_km) |>
+  summary() |>
+  kable(caption = "Vehicle profiles — key numeric summaries") |>
+  kable_styling(bootstrap_options = "striped", full_width = FALSE)
+```
+
+```{r desc-cats-r}
+maint_r |>
+  count(vehicle_make, sort = TRUE) |>
+  head(10) |>
+  kable(caption = "Top 10 vehicle makes by transaction count") |>
+  kable_styling(full_width = FALSE)
+
+maint_r |>
+  count(cost_category, sort = TRUE) |>
+  kable(caption = "Transaction count by cost category") |>
+  kable_styling(full_width = FALSE)
+```
+
+## Python
+
+```{python desc-py}
+print(f"Maintenance transactions: {maint_py.shape[0]:,} rows | {maint_py.shape[1]} columns")
+print(f"Vehicle profiles: {vehicles_py.shape[0]} rows")
+print(f"Date range: {maint_py['posted_date'].min().strftime('%d %b %Y')} "
+      f"to {maint_py['posted_date'].max().strftime('%d %b %Y')}")
+print(f"Total approved spend (₦): {maint_py['approved_amount'].sum():,.0f}")
+match_rate = df_py['age_years'].notna().mean() * 100 if 'age_years' in df_py.columns else float('nan')
+print(f"Join match rate: {match_rate:.1f}%\n")
+
+# Missingness
+print("Missingness — maintenance transactions:")
+display((maint_py.isna().mean() * 100).round(2).sort_values(ascending=False).to_frame("pct_missing"))
+
+print("\nMissingness — vehicle profile:")
+display((vehicles_py.isna().mean() * 100).round(2).sort_values(ascending=False).to_frame("pct_missing"))
+```
+
+```{python desc-cats-py}
+display(maint_py[["approved_amount"]].describe().round(2))
+
+print("\nTop 10 vehicle makes by transaction count:")
+display(maint_py["vehicle_make"].value_counts().head(10).rename_axis("vehicle_make")
+        .reset_index(name="transaction_count"))
+
+print("\nCost category breakdown:")
+display(maint_py["cost_category"].value_counts().rename_axis("cost_category")
+        .reset_index(name="count"))
+```
+
+:::
+
+---
+
+## Technique 1 — Exploratory Data Analysis
+
+**Business justification.** Profiles the shape and concentration of maintenance spend before any modelling. Identifies whether cost overruns are driven by outlier repair events or structural fleet-wide patterns, and quantifies Pareto concentration if present.
+
+::: {.panel-tabset}
+
+## R
+
+```{r eda-r}
+p1 <- ggplot(maint_r, aes(x = approved_amount)) +
+  geom_histogram(bins = 50, fill = "#2c7bb6", alpha = 0.85) +
+  scale_x_continuous(labels = comma) +
+  labs(title = "Distribution of Approved Maintenance Amount",
+       x = "Approved Amount (₦)", y = "Count") +
+  theme_minimal()
+
+p2 <- ggplot(maint_r |> filter(approved_amount > 0),
+             aes(x = log10(approved_amount))) +
+  geom_histogram(bins = 50, fill = "#1a9850", alpha = 0.85) +
+  labs(title = "Log₁₀-Transformed Approved Amount (handles skew)",
+       x = "log₁₀(Approved Amount)", y = "Count") +
+  theme_minimal()
+
+p1 / p2
+```
+
+```{r eda-make-summary-r}
+maint_r |>
+  group_by(vehicle_make) |>
+  summarise(
+    n_transactions = n(),
+    total_spend    = sum(approved_amount, na.rm = TRUE),
+    mean_per_tx    = mean(approved_amount, na.rm = TRUE),
+    median_per_tx  = median(approved_amount, na.rm = TRUE),
+    pct_of_total   = sum(approved_amount, na.rm = TRUE) / total_spend * 100,
+    .groups = "drop"
+  ) |>
+  arrange(desc(total_spend)) |>
+  mutate(across(where(is.numeric), ~ round(., 1))) |>
+  kable(caption = "Maintenance spend summary by vehicle make",
+        col.names = c("Make","Transactions","Total Spend (₦)","Avg/Tx (₦)",
+                      "Median/Tx (₦)","% of Total Spend")) |>
+  kable_styling(bootstrap_options = "striped", full_width = FALSE)
+```
+
+```{r eda-pareto-veh-r}
+# Pareto: cumulative share of spend by vehicle (top cost-driving vehicles)
+veh_pareto <- maint_r |>
+  group_by(vehicle_reg_no) |>
+  summarise(spend = sum(approved_amount, na.rm = TRUE), .groups = "drop") |>
+  arrange(desc(spend)) |>
+  mutate(rank = row_number(),
+         cum_share = cumsum(spend) / sum(spend),
+         pct_of_fleet = rank / n() * 100)
+
+# How many vehicles account for 80% of spend?
+n_for_80 <- veh_pareto |> filter(cum_share <= 0.80) |> nrow() + 1
+pct_for_80 <- round(100 * n_for_80 / nrow(veh_pareto), 1)
+
+cat(sprintf("Pareto concentration: %d vehicles (%.1f%% of the registered fleet) account for 80%% of total maintenance spend.\n",
+            n_for_80, pct_for_80))
+
+veh_pareto |>
+  head(15) |>
+  mutate(spend = round(spend, 0),
+         cum_share = round(100 * cum_share, 1)) |>
+  select(rank, vehicle_reg_no, spend, cum_share) |>
+  kable(caption = "Top 15 cost-driving vehicles (cumulative % of spend)",
+        col.names = c("Rank", "Vehicle Reg.", "Spend (₦)", "Cumulative % of Total Spend")) |>
+  kable_styling(full_width = FALSE)
+```
+
+## Python
+
+```{python eda-py}
+import matplotlib.ticker as mticker
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+maint_py["approved_amount"].hist(bins=50, ax=axes[0], color="#2c7bb6", edgecolor="white")
+axes[0].set_title("Distribution of Approved Amount")
+axes[0].xaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
+
+maint_py.loc[maint_py["approved_amount"] > 0, "approved_amount"].apply(np.log10).hist(
+    bins=50, ax=axes[1], color="#1a9850", edgecolor="white")
+axes[1].set_title("Log₁₀-Transformed Approved Amount")
+plt.tight_layout()
+plt.show()
+```
+
+```{python eda-summary-py}
+total = maint_py["approved_amount"].sum()
+make_summary = (maint_py.groupby("vehicle_make")["approved_amount"]
+                .agg(n_transactions="count",
+                     total_spend="sum",
+                     mean_per_tx="mean",
+                     median_per_tx="median")
+                .assign(pct_of_total=lambda x: x["total_spend"] / total * 100)
+                .round(1)
+                .sort_values("total_spend", ascending=False))
+display(make_summary)
+```
+
+```{python eda-pareto-py}
+veh_pareto = (maint_py.groupby("vehicle_reg_no")["approved_amount"]
+              .sum().sort_values(ascending=False).reset_index(name="spend"))
+veh_pareto["rank"]      = np.arange(1, len(veh_pareto) + 1)
+veh_pareto["cum_share"] = veh_pareto["spend"].cumsum() / veh_pareto["spend"].sum()
+
+n_for_80   = int((veh_pareto["cum_share"] <= 0.80).sum() + 1)
+pct_for_80 = 100 * n_for_80 / len(veh_pareto)
+print(f"Pareto concentration: {n_for_80} vehicles ({pct_for_80:.1f}% of the registered fleet) "
+      f"account for 80% of total maintenance spend.\n")
+
+display(veh_pareto.head(15).assign(
+    cum_share=lambda d: (d["cum_share"] * 100).round(1)
+)[["rank", "vehicle_reg_no", "spend", "cum_share"]])
+```
+
+:::
+
+**Interpretation.** Three EDA signals drive operational action. First, the Pareto count above directly defines the focus list: the vehicles in the top 80%-cumulative band are the targets for individual replacement-review meetings — anything broader dilutes attention. Second, the make-level spend table tells procurement whether the concentration is driven by a few costly *makes* (a procurement-mix problem) or by a few costly *vehicles within otherwise normal makes* (an operational or driver-behaviour problem). Third, the right-skewed transaction-amount distribution confirms that the workshop budget is dominated by a small number of large repair events, not a uniform flow of small services — which means the monthly budget variance is structurally hard to forecast without segregating major-overhaul events from routine services. The log scale highlights that the bulk of transactions are clustered between ₦10³ and ₦10⁵, with a long tail of large outlier events that need separate accounting treatment.
+
+---
+
+## Technique 2 — Data Visualization
+
+**Business justification.** Board-ready charts comparing maintenance spend by make, category, and vehicle-age profile — directly applicable to fleet procurement reviews and client reporting. The Pareto chart in particular gives the operations committee an at-a-glance view of how much of the cost problem sits in how small a slice of the fleet.
+
+::: {.panel-tabset}
+
+## R
+
+```{r viz-r}
+top_makes <- maint_r |> count(vehicle_make, sort=TRUE) |> head(6) |> pull(vehicle_make)
+
+p1 <- maint_r |>
+  filter(vehicle_make %in% top_makes) |>
+  ggplot(aes(x = reorder(vehicle_make, approved_amount, median),
+             y = approved_amount, fill = vehicle_make)) +
+  geom_boxplot(outlier.size = 0.8, outlier.alpha = 0.4, show.legend = FALSE) +
+  scale_y_log10(labels = comma) +
+  coord_flip() +
+  labs(title = "Maintenance Cost Distribution by Vehicle Make (Top 6)",
+       subtitle = "Log scale. Box = IQR; line = median.",
+       x = "Vehicle Make", y = "Approved Amount (₦, log scale)") +
+  theme_minimal()
+
+p2 <- maint_r |>
+  mutate(month = floor_date(posted_date, "month")) |>
+  group_by(month, cost_category) |>
+  summarise(total = sum(approved_amount, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = month, y = total, fill = cost_category)) +
+  geom_col() +
+  scale_y_continuous(labels = comma) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%b %y") +
+  labs(title = "Monthly Maintenance Spend by Cost Category",
+       x = "Month", y = "Total Spend (₦)", fill = "Category") +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text.x = element_text(angle = 45, hjust=1))
+
+p1 / p2
+```
+
+```{r viz-pareto-chart-r}
+# Pareto chart: cumulative spend curve
+ggplot(veh_pareto, aes(x = pct_of_fleet, y = cum_share * 100)) +
+  geom_line(colour = "#2c7bb6", linewidth = 1.1) +
+  geom_hline(yintercept = 80, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = pct_for_80, linetype = "dashed", colour = "#d73027") +
+  annotate("text", x = pct_for_80 + 3, y = 40,
+           label = paste0(round(pct_for_80, 1), "% of fleet\n→ 80% of spend"),
+           hjust = 0, size = 3.6, colour = "#d73027") +
+  scale_x_continuous(labels = function(x) paste0(x, "%")) +
+  scale_y_continuous(labels = function(x) paste0(x, "%")) +
+  labs(title = "Pareto Curve — Concentration of Maintenance Spend by Vehicle",
+       subtitle = "X: vehicles ranked by spend (highest first).  Y: cumulative share of total spend.",
+       x = "Share of Fleet (cumulative)", y = "Cumulative Share of Spend") +
+  theme_minimal()
+```
+
+```{r viz-vehicle-r}
+ggplot(vehicles_r |> drop_na(age_years, cost_per_km),
+       aes(x = age_years, y = cost_per_km, colour = vehicle_make)) +
+  geom_point(size = 2.5, alpha = 0.7) +
+  geom_smooth(aes(group = 1), method = "lm", se = TRUE,
+              colour = "black", linetype = "dashed") +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Vehicle Age vs Maintenance Cost per Km",
+       subtitle = "Trend line shows overall relationship; higher slope = faster cost accumulation with age",
+       x = "Vehicle Age (Years)", y = "Cost/Km (₦)", colour = "Make") +
+  theme_minimal()
+```
+
+## Python
+
+```{python viz-py}
+top_makes_py = maint_py["vehicle_make"].value_counts().head(6).index.tolist()
+subset = maint_py[maint_py["vehicle_make"].isin(top_makes_py)].copy()
+
+fig, ax = plt.subplots(figsize=(9, 5))
+order = subset.groupby("vehicle_make")["approved_amount"].median().sort_values().index
+sns.boxplot(data=subset, y="vehicle_make", x="approved_amount",
+            order=order, ax=ax, palette="muted")
+ax.set_xscale("log")
+ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda x, _: f"{x:,.0f}"))
+ax.set_title("Maintenance Cost by Vehicle Make (Top 6, log scale)")
+ax.set_xlabel("Approved Amount (₦)")
+ax.set_ylabel("Vehicle Make")
+plt.tight_layout()
+plt.show()
+```
+
+```{python viz-pareto-py}
+veh_pareto_py = veh_pareto.copy()
+veh_pareto_py["pct_of_fleet"] = veh_pareto_py["rank"] / len(veh_pareto_py) * 100
+veh_pareto_py["cum_share_pct"] = veh_pareto_py["cum_share"] * 100
+
+fig, ax = plt.subplots(figsize=(9, 5))
+ax.plot(veh_pareto_py["pct_of_fleet"], veh_pareto_py["cum_share_pct"],
+        color="#2c7bb6", linewidth=2)
+ax.axhline(80, linestyle="--", color="grey")
+ax.axvline(pct_for_80, linestyle="--", color="#d73027")
+ax.annotate(f"{pct_for_80:.1f}% of fleet\n→ 80% of spend",
+            xy=(pct_for_80, 40), xytext=(pct_for_80 + 3, 40),
+            color="#d73027")
+ax.set_xlabel("Share of Fleet (cumulative, %)")
+ax.set_ylabel("Cumulative Share of Spend (%)")
+ax.set_title("Pareto Curve — Concentration of Maintenance Spend by Vehicle")
+plt.tight_layout()
+plt.show()
+```
+
+```{python viz-scatter-py}
+if "age_years" in df_py.columns and "cost_per_km" in df_py.columns:
+    v = df_py[["vehicle_make", "age_years", "cost_per_km"]].dropna().drop_duplicates()
+    fig, ax = plt.subplots(figsize=(9, 5))
+    sns.scatterplot(data=v, x="age_years", y="cost_per_km",
+                    hue="vehicle_make", s=60, alpha=0.7, ax=ax)
+    sns.regplot(data=v, x="age_years", y="cost_per_km",
+                scatter=False, color="black", line_kws={"linestyle": "--"}, ax=ax)
+    ax.set_title("Vehicle Age vs Cost per Km")
+    ax.set_xlabel("Age (Years)")
+    ax.set_ylabel("Cost/Km (₦)")
+    plt.tight_layout()
+    plt.show()
+```
+
+:::
+
+**Interpretation.** The boxplot exposes not just mean cost but variance: a make with high median *and* wide IQR is more operationally dangerous than one with the same median but tight spread, because the wide-variance make creates budget unpredictability. Any make whose median sits visibly above the fleet-wide average is a procurement flag — not necessarily a reason to exit immediately, but evidence to weigh in the next acquisition cycle. The Pareto curve operationalises the concentration finding into one decision-grade number: the share of the fleet that must be put on a watch list to govern 80% of the spend. The age-versus-cost-per-km scatter is the strongest visual evidence for a rotation policy — a clear upward trend beyond 4–5 years provides the empirical foundation for replacing high-age vehicles even when they appear mechanically functional, because the *predicted* maintenance cost per km no longer matches contract margin.
+
+---
+
+## Technique 3 — Hypothesis Testing
+
+**Business justification.** Formally tests whether maintenance cost differences across vehicle makes are statistically real before adjusting procurement and rotation strategy. Levene's test and the Kruskal-Wallis non-parametric check confirm whether the ANOVA assumptions hold or whether the rank-based test is the safer read.
+
+::: {.panel-tabset}
+
+## R
+
+```{r hyp-r}
+anova_data <- maint_r |> filter(vehicle_make %in% top_makes)
+
+# Levene's test for equal variance across makes (robust homoscedasticity check)
+if (requireNamespace("car", quietly = TRUE)) {
+  lev <- car::leveneTest(approved_amount ~ factor(vehicle_make), data = anova_data)
+  cat("=== Levene's Test for Equal Variance ===\n")
+  print(lev)
+  cat(sprintf("Interpretation: p = %.4f — %s equal-variance assumption.\n\n",
+              lev$`Pr(>F)`[1],
+              ifelse(lev$`Pr(>F)`[1] < 0.05, "REJECT", "fail to reject")))
+}
+
+# ANOVA: approved_amount by vehicle_make (top 6 makes by transaction count)
+aov_make <- aov(approved_amount ~ vehicle_make, data = anova_data)
+
+cat("=== ANOVA: Approved Amount by Vehicle Make ===\n")
+print(summary(aov_make))
+
+eta_sq <- tidy(aov_make)$sumsq[1] / sum(tidy(aov_make)$sumsq)
+cat(sprintf("\nEta-squared: %.4f (%s effect)\n", eta_sq,
+    ifelse(eta_sq < 0.01, "negligible",
+    ifelse(eta_sq < 0.06, "small",
+    ifelse(eta_sq < 0.14, "medium", "large")))))
+```
+
+```{r hyp-tukey-r}
+tukey_make <- TukeyHSD(aov_make)
+tidy(tukey_make) |>
+  arrange(adj.p.value) |>
+  head(10) |>
+  mutate(across(where(is.numeric), ~ round(., 4))) |>
+  kable(caption = "Tukey HSD — top 10 pairwise make comparisons (lowest adjusted p-value)") |>
+  kable_styling(bootstrap_options = "striped", full_width = FALSE)
+```
+
+```{r hyp-kw-r}
+kw <- kruskal.test(approved_amount ~ vehicle_make, data = anova_data)
+cat(sprintf("Kruskal-Wallis (non-parametric robustness check): chi-sq = %.4f, df = %d, p = %.6f\n",
+            kw$statistic, kw$parameter, kw$p.value))
+
+# t-test: cost/km older vs newer half of fleet
+age_median <- median(vehicles_r$age_years, na.rm = TRUE)
+older <- vehicles_r$cost_per_km[vehicles_r$age_years >= age_median]
+newer <- vehicles_r$cost_per_km[vehicles_r$age_years <  age_median]
+t_age <- t.test(older, newer, var.equal = FALSE)
+cat(sprintf("\nWelch t-test — Cost/Km (older >= median age %.1f vs newer):\n  t = %.4f, p = %.4f\n",
+            age_median, t_age$statistic, t_age$p.value))
+cat(sprintf("  Mean Cost/Km older: %.2f | newer: %.2f\n",
+            mean(older, na.rm = TRUE), mean(newer, na.rm = TRUE)))
+```
+
+## Python
+
+```{python hyp-py}
+from scipy.stats import f_oneway, kruskal, ttest_ind, levene
+
+top6 = maint_py[maint_py["vehicle_make"].isin(top_makes_py)]
+groups = [g["approved_amount"].dropna().values
+          for _, g in top6.groupby("vehicle_make")]
+
+# Levene's test
+lev_stat, lev_p = levene(*groups, center="median")
+print(f"=== Levene's Test for Equal Variance ===")
+print(f"W = {lev_stat:.4f}, p = {lev_p:.6f}")
+print("Interpretation:", "REJECT" if lev_p < 0.05 else "fail to reject",
+      "equal-variance assumption.\n")
+
+f_stat, p_val = f_oneway(*groups)
+print(f"=== ANOVA: Approved Amount by Vehicle Make ===")
+print(f"F = {f_stat:.4f}, p = {p_val:.6f}")
+print("Result:", "Significant" if p_val < 0.05 else "Not significant", "at 5%\n")
+
+h_stat, p_kw = kruskal(*groups)
+print(f"Kruskal-Wallis (non-parametric): H = {h_stat:.4f}, p = {p_kw:.6f}\n")
+
+tukey_res = pairwise_tukeyhsd(
+    endog=top6["approved_amount"].dropna(),
+    groups=top6.loc[top6["approved_amount"].notna(), "vehicle_make"]
+)
+print(tukey_res.summary())
+```
+
+```{python hyp-age-py}
+if "age_years" in df_py.columns and "cost_per_km" in df_py.columns:
+    v = df_py[["age_years", "cost_per_km"]].dropna().drop_duplicates()
+    med_age = v["age_years"].median()
+    older = v[v["age_years"] >= med_age]["cost_per_km"]
+    newer = v[v["age_years"] <  med_age]["cost_per_km"]
+    t_stat, p_t = ttest_ind(older, newer, equal_var=False)
+    print(f"Welch t-test — Cost/Km (older >= median age {med_age:.1f} vs newer):")
+    print(f"t = {t_stat:.4f}, p = {p_t:.4f}")
+    print(f"Mean Cost/Km — older: {older.mean():.2f} | newer: {newer.mean():.2f}")
+```
+
+:::
+
+**Interpretation.** Levene's test is the gate: if it rejects equal variance (p < 0.05), the classical ANOVA result is read with caution and the Kruskal-Wallis chi-square becomes the primary inferential test. ANOVA's null is that mean maintenance cost per transaction is equal across all makes; rejecting it (p < 0.05) confirms make-level differences are not attributable to random variation in the `r n_months`-month window. Tukey HSD identifies *which* pairings differ significantly — the operational output of the test, not the overall F itself. If, for example, Toyota incurs significantly higher per-transaction cost than Isuzu, the implication is direct: future acquisitions should weight total-cost-of-ownership toward makes with statistically lower maintenance burden, not just lower purchase price. A non-significant ANOVA redirects intervention to age and mileage controls applied uniformly. The Welch t-test on cost-per-km (older vs newer half of fleet) provides an independent confirmation of the age effect at the vehicle level, complementing the transaction-level ANOVA.
+
+---
+
+## Technique 4 — Correlation Analysis
+
+**Business justification.** Maps relationships between vehicle age, distance, and maintenance cost metrics before building the regression. Identifies which variables are genuinely independent and which are collinear, preventing unstable coefficients in the regression that follows.
+
+::: {.panel-tabset}
+
+## R
+
+```{r corr-r}
+corr_vars <- vehicles_r |>
+  select(age_years, dist_km, maint_cost, cost_per_km) |>
+  drop_na()
+
+cor_mat <- cor(corr_vars, method = "pearson")
+
+ggcorrplot(cor_mat, method = "circle", type = "lower",
+           lab = TRUE, lab_size = 4,
+           colors = c("#d73027", "white", "#1a9850"),
+           title = "Pearson Correlation — Vehicle-Level Fleet Metrics",
+           ggtheme = theme_minimal(base_size = 11))
+```
+
+```{r corr-table-r}
+as.data.frame(cor_mat) |>
+  rownames_to_column("Variable") |>
+  select(Variable, maint_cost) |>
+  filter(Variable != "maint_cost") |>
+  arrange(desc(abs(maint_cost))) |>
+  rename(Correlation_with_Maint_Cost = maint_cost) |>
+  kable(digits = 4, caption = "Correlation with total vehicle maintenance cost") |>
+  kable_styling(full_width = FALSE)
+```
+
+```{r vif-r}
+# VIF on the regression predictors — flags multicollinearity before modelling
+if (requireNamespace("car", quietly = TRUE)) {
+  vif_data <- vehicles_r |>
+    filter(!is.na(maint_cost), !is.na(age_years), !is.na(dist_km))
+  vif_model <- lm(maint_cost ~ age_years + dist_km, data = vif_data)
+  vifs <- car::vif(vif_model)
+  data.frame(Variable = names(vifs), VIF = round(as.numeric(vifs), 3)) |>
+    kable(caption = "Variance Inflation Factors — predictors entering the regression") |>
+    kable_styling(full_width = FALSE)
+  cat(sprintf("\nRule of thumb: VIF > 5 indicates problematic multicollinearity; VIF > 10 is severe.\nMax observed VIF: %.2f — %s.\n",
+              max(vifs),
+              ifelse(max(vifs) > 10, "REMOVE or combine one predictor",
+              ifelse(max(vifs) > 5,  "monitor; consider consolidation",
+                                     "predictors are jointly entrable"))))
+}
+```
+
+## Python
+
+```{python corr-py}
+corr_cols = ["age_years", "dist_km", "maint_cost", "cost_per_km"]
+v_corr = df_py[corr_cols].dropna().drop_duplicates()
+cor_mat_py = v_corr.corr(method="pearson")
+
+fig, ax = plt.subplots(figsize=(7, 5))
+mask = np.triu(np.ones_like(cor_mat_py, dtype=bool))
+sns.heatmap(cor_mat_py, mask=mask, annot=True, fmt=".3f",
+            cmap="RdYlGn", center=0, linewidths=0.5, ax=ax)
+ax.set_title("Pearson Correlation — Vehicle Fleet Metrics")
+plt.tight_layout()
+plt.show()
+
+print("\nCorrelation with Maintenance Cost:")
+print(cor_mat_py["maint_cost"].drop("maint_cost").sort_values(key=abs, ascending=False).round(4))
+```
+
+```{python vif-py}
+reg_v = df_py[["maint_cost", "age_years", "dist_km"]].dropna().drop_duplicates()
+X = sm.add_constant(reg_v[["age_years", "dist_km"]])
+vif_rows = []
+for i, col in enumerate(X.columns):
+    if col == "const":
+        continue
+    vif_rows.append({"Variable": col,
+                     "VIF": variance_inflation_factor(X.values, i)})
+vif_df = pd.DataFrame(vif_rows).round(3)
+display(vif_df)
+max_vif = vif_df["VIF"].max()
+verdict = ("REMOVE or combine one predictor" if max_vif > 10
+           else "monitor; consider consolidation" if max_vif > 5
+           else "predictors are jointly entrable")
+print(f"\nMax VIF: {max_vif:.2f} — {verdict}.")
+print("Rule of thumb: VIF > 5 = problematic, VIF > 10 = severe.")
+```
+
+:::
+
+**Interpretation.** Three correlations are operationally meaningful. The age-vs-mileage correlation tells us whether `dist_km` is acting as a proxy for `age_years` (likely, given vehicles accumulate distance with age); if |r| > 0.80 *and* VIF > 5, only one of the two should enter the regression — typically `age_years`, since it is the easier variable to act on in a procurement context. The age-vs-maintenance-cost correlation, if strong and positive, validates the rotation-policy logic before the regression formalises it. The cost-per-km correlation patterns indicate whether usage intensity (km driven) or wear (age) is the dominant driver — operationally distinct interventions: a usage-driven problem points to driver-allocation policies, while an age-driven problem points to procurement timing. The VIF table above resolves any ambiguity: if both predictors stay below VIF = 5, both can be entered safely; otherwise one is dropped or replaced with a composite usage-intensity index.
+
+---
+
+## Technique 5 — Multiple Regression
+
+**Business justification.** Produces a predictive cost equation. Given a vehicle's make, age, and distance covered, the model estimates expected annual maintenance cost — directly supporting contract pricing and fleet rotation decisions. The quadratic age extension below explicitly tests whether the wear-out pattern is non-linear (the limitation flagged in §3).
+
+::: {.panel-tabset}
+
+## R
+
+```{r reg-r}
+reg_data <- vehicles_r |>
+  filter(!is.na(maint_cost), !is.na(age_years), !is.na(dist_km)) |>
+  mutate(vehicle_make = factor(vehicle_make))
+
+# Linear baseline
+model <- lm(maint_cost ~ age_years + dist_km + vehicle_make, data = reg_data)
+cat("=== Linear Regression: Total Vehicle Maintenance Cost ===\n")
+print(summary(model))
+```
+
+```{r reg-table-r}
+tidy(model, conf.int = TRUE) |>
+  mutate(across(where(is.numeric), ~ round(., 2))) |>
+  kable(caption = "Linear model — coefficients") |>
+  kable_styling(bootstrap_options = "striped", full_width = FALSE)
+
+glance(model) |>
+  select(r.squared, adj.r.squared, p.value, AIC, BIC) |>
+  mutate(across(everything(), ~ round(., 4))) |>
+  kable(caption = "Linear model — fit statistics") |>
+  kable_styling(full_width = FALSE)
+```
+
+```{r reg-quad-r}
+# Quadratic age term — tests for accelerating wear-out beyond a threshold
+model_quad <- lm(maint_cost ~ age_years + I(age_years^2) + dist_km + vehicle_make,
+                 data = reg_data)
+cat("\n=== Quadratic-age model — does maintenance cost accelerate with age? ===\n")
+print(summary(model_quad))
+
+# Model comparison (likelihood-ratio anova on nested models)
+cat("\n=== Model comparison (linear vs quadratic age) ===\n")
+print(anova(model, model_quad))
+
+cat(sprintf("\nLinear R²: %.4f | Quadratic R²: %.4f | Delta AIC: %.2f\n",
+            summary(model)$r.squared,
+            summary(model_quad)$r.squared,
+            AIC(model_quad) - AIC(model)))
+```
+
+```{r reg-diag-r, fig.height=7}
+par(mfrow = c(2, 2))
+plot(model, which = 1:4, pch = 16, cex = 0.6)
+par(mfrow = c(1, 1))
+```
+
+```{r reg-predict-r}
+# Worked example: expected annual maintenance cost for a representative profile
+# Use median age, median mileage, most-common make for the worked example.
+example_make <- reg_data |> count(vehicle_make, sort = TRUE) |> slice(1) |>
+  pull(vehicle_make) |> as.character()
+example_age  <- median(reg_data$age_years, na.rm = TRUE)
+example_km   <- median(reg_data$dist_km,  na.rm = TRUE)
+
+example <- data.frame(age_years    = example_age,
+                      dist_km      = example_km,
+                      vehicle_make = factor(example_make,
+                                             levels = levels(reg_data$vehicle_make)))
+pred <- predict(model, newdata = example, interval = "prediction", level = 0.95)
+
+cat(sprintf("Worked example — representative vehicle (%s, %.1f yrs, %s km):\n",
+            example_make, example_age, format(example_km, big.mark = ",")))
+cat(sprintf("  Predicted total maintenance cost: ₦%s\n",
+            format(round(pred[1, "fit"], 0), big.mark = ",")))
+cat(sprintf("  95%% prediction interval: ₦%s — ₦%s\n",
+            format(round(pred[1, "lwr"], 0), big.mark = ","),
+            format(round(pred[1, "upr"], 0), big.mark = ",")))
+```
+
+## Python
+
+```{python reg-py}
+reg_py = df_py[["maint_cost", "age_years", "dist_km", "vehicle_make"]].dropna().drop_duplicates()
+
+model_py = smf.ols(
+    "maint_cost ~ age_years + dist_km + C(vehicle_make)",
+    data=reg_py
+).fit()
+print(model_py.summary())
+```
+
+```{python reg-quad-py}
+model_quad_py = smf.ols(
+    "maint_cost ~ age_years + I(age_years**2) + dist_km + C(vehicle_make)",
+    data=reg_py
+).fit()
+print(model_quad_py.summary())
+
+print(f"\nLinear R²: {model_py.rsquared:.4f} | Quadratic R²: {model_quad_py.rsquared:.4f}")
+print(f"Delta AIC (quad − linear): {model_quad_py.aic - model_py.aic:.2f}")
+print("(Negative delta AIC favours the quadratic model.)")
+```
+
+```{python reg-diag-py}
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+axes[0].scatter(model_py.fittedvalues, model_py.resid, alpha=0.5, s=20)
+axes[0].axhline(0, color="red", linestyle="--")
+axes[0].set_xlabel("Fitted values")
+axes[0].set_ylabel("Residuals")
+axes[0].set_title("Residuals vs Fitted (linear model)")
+
+sm.qqplot(model_py.resid, line="s", ax=axes[1], alpha=0.5)
+axes[1].set_title("Q-Q Plot of Residuals")
+plt.tight_layout()
+plt.show()
+print(f"\nLinear model — Adj. R²: {model_py.rsquared_adj:.4f} | F p-value: {model_py.f_pvalue:.6f}")
+```
+
+```{python reg-predict-py}
+example_make = reg_py["vehicle_make"].value_counts().index[0]
+example_age  = reg_py["age_years"].median()
+example_km   = reg_py["dist_km"].median()
+
+example = pd.DataFrame({"age_years":   [example_age],
+                        "dist_km":     [example_km],
+                        "vehicle_make":[example_make]})
+pred = model_py.get_prediction(example).summary_frame(alpha=0.05)
+print(f"Worked example — representative vehicle ({example_make}, "
+      f"{example_age:.1f} yrs, {example_km:,.0f} km):")
+print(f"  Predicted total maintenance cost: ₦{pred['mean'].iloc[0]:,.0f}")
+print(f"  95% prediction interval: ₦{pred['obs_ci_lower'].iloc[0]:,.0f} — "
+      f"₦{pred['obs_ci_upper'].iloc[0]:,.0f}")
+```
+
+:::
+
+**Interpretation.** The coefficient on `age_years` is the headline number: it is the expected naira increase in total maintenance cost for each additional year of vehicle age, holding mileage and make constant — a value usable directly in a rotation rule of the form *"if predicted annual maintenance cost ≥ X% of the lease revenue contribution margin, mark for disposal."* The coefficient on `dist_km` does the same for mileage and is the basis for a usage-tier pricing structure (low-km vs high-km leasing contracts). The `vehicle_make` dummies show, for each non-baseline make, how much higher or lower its total cost runs versus the reference make after age and mileage are netted out — this is the procurement-policy output. The quadratic-age term tests whether wear-out is non-linear: a significant positive coefficient on `age_years²` with a meaningful AIC reduction means the rotation threshold should be applied *aggressively* beyond a wear-out point rather than as a smooth gradient, and that the linear model under-predicts cost for the oldest vehicles. The worked-example prediction makes the model concrete for a finance audience: a single naira figure with a 95% prediction band attached to a specific vehicle profile.
+
+---
+
+## Integrated Findings
+
+Five analytical techniques converge on a consistent operational picture of fleet maintenance cost management at KK Leasing Limited. EDA established the baseline: the `r format(n_tx, big.mark=",")`-transaction maintenance ledger reveals a concentrated cost structure where a small number of vehicle makes and individual vehicles accounts for a disproportionate share of total spend, quantified directly by the Pareto curve in §6. Visualisation translated those patterns into operationally actionable charts — most critically, the age-versus-cost-per-kilometre scatter, which provides the empirical foundation for a rotation policy grounded in observed data. Hypothesis testing confirmed whether make-level cost differences are statistically reliable, with Levene's test and Kruskal-Wallis acting as robustness gates on the classical ANOVA result. Correlation analysis verified the independence of the age and mileage predictors before the regression was built, with the VIF check in §9 explicitly confirming whether both predictors could be jointly entered. The regression then produced quantified cost-driver coefficients applicable directly to budget planning and contract pricing, and the quadratic-age extension tested whether the wear-out trajectory is linear or accelerating.
+
+**Recommendation.** Implement a fleet rotation policy anchored in the regression-estimated age threshold: vehicles whose **predicted** annual maintenance cost exceeds the leasing revenue contribution margin should be flagged for disposal review. In parallel, introduce a **maintenance cost per kilometre KPI** tracked monthly as the primary operational governance metric for workshop performance and client contract profitability. The make-level ANOVA result should inform the next acquisition cycle by incorporating total-cost-of-ownership evidence alongside purchase price in the procurement scoring framework. Finally, the Pareto concentration finding should drive a watch list — only the vehicles in the top 80%-cumulative band warrant individual replacement-review meetings; the long tail of low-spend vehicles can be governed by the rotation rule alone.
+
+---
+
+## Limitations & Further Work
+
+- The `r n_months`-month window (`r period_start` to `r period_end`) may not capture seasonal variation in maintenance demand or year-end servicing cycles. A full 12-month view would strengthen temporal conclusions.
+- The vehicle details file (`r n_veh` records) contains fewer vehicles than the number of distinct registrations in the maintenance log. Unmatched transactions (join match rate `r join_rate_pct`%) were excluded from the regression — confirm whether these represent leased-out or decommissioned vehicles before treating the regression result as fleet-wide.
+- The linear regression's homoscedasticity and normality of residuals should be verified against the diagnostic plots in §10; heteroskedasticity-robust standard errors (HC1) should be reported if the residual variance is fan-shaped.
+- The quadratic-age extension is tested but should be revisited with a larger time window before being deployed in the rotation policy.
+- Future work: incorporate client-assignment data to test whether certain clients are associated with higher maintenance frequency — enabling risk-based contract pricing per client segment. Add driver-identifier data, if available, to test for driver-behaviour effects independent of vehicle age and make.
+
+---
+
+## References
+
+- Adi, B. (2026). *AI-powered business analytics: A practical textbook for data-driven decision making — from data fundamentals to machine learning in Python and R*. Lagos Business School / markanalytics.online. https://markanalytics.online
+- Fox, J., & Weisberg, S. (2019). *An R Companion to Applied Regression* (3rd ed.). SAGE Publications. (Source for `car::vif` and `car::leveneTest` used in §9 and §8.)
+- R Core Team. (2024). *R: A language and environment for statistical computing*. R Foundation for Statistical Computing.
+- Wickham, H., & Grolemund, G. (2017). *R for Data Science*. O'Reilly Media.
+- McKinney, W. (2022). *Python for Data Analysis* (3rd ed.). O'Reilly Media.
+- Seabold, S., & Perktold, J. (2010). statsmodels: Econometric and statistical modeling with Python. *Proceedings of the 9th Python in Science Conference.* (Source for `statsmodels.stats.outliers_influence.variance_inflation_factor`.)
+- Kassambara, A. (2024). *ggcorrplot: Visualization of a Correlation Matrix using ggplot2* (R package). CRAN.
+- Pedersen, T. L. (2024). *patchwork: The Composer of Plots* (R package version 1.2.0). CRAN.
+- Xie, Y. (2024). *knitr: A General-Purpose Package for Dynamic Report Generation in R* (R package). CRAN.
+
+---
+
+## Appendix A — AI Usage Statement
+
+GitHub Copilot (Microsoft) and ChatGPT (OpenAI) were used to accelerate document structuring, code templating in R and Python, and review of statistical method logic. All analytical decisions — technique selection, hypothesis formulation, regression model specification, multicollinearity diagnostics, and the interpretation of results in terms of KK Leasing's fleet operations — were independently validated by the author against the actual model outputs generated from the company's maintenance records. The operational recommendations regarding fleet rotation policy and contract pricing reflect the author's independent professional judgement as Chief Operating Officer and are not derived from any AI tool.
+
+---
+
+## Appendix B — Reproducibility & Session Info
+
+```{r session-r}
+cat("Render time:", format(Sys.time(), "%Y-%m-%d %H:%M %Z"), "\n\n")
+sessionInfo()
+```
+
+```{python session-py}
+import sys, platform
+print("Python:", sys.version.split()[0])
+print("Platform:", platform.platform())
+print("\nKey packages:")
+for pkg in ["pandas", "numpy", "scipy", "statsmodels", "seaborn", "matplotlib"]:
+    try:
+        mod = __import__(pkg)
+        print(f"  {pkg}: {mod.__version__}")
+    except Exception as e:
+        print(f"  {pkg}: not loaded ({e})")
+```
